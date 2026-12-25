@@ -1,0 +1,192 @@
+name: Build xray
+
+# Builds XTLS/Xray-core at the one upstream commit named in UPSTREAM with every
+# file of patches/ applied, in the order of their names. Started by hand: a run
+# builds and tests, and keeps the archives and their checksums as an artifact;
+# with publish it also creates release xray-<tag>+sb.<N>. A release tag is
+# published once: other contents need a new patch level, which makes a new tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create the release (otherwise the build is only kept as an artifact of this run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-xray
+  cancel-in-progress: false
+
+env:
+  # Patches apply in byte order of their names, whatever the runner's locale.
+  LC_ALL: C
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.up.outputs.tag }}
+      commit: ${{ steps.up.outputs.commit }}
+      version: ${{ steps.patch.outputs.version }}
+      release_tag: ${{ steps.patch.outputs.release_tag }}
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          path: build-repo
+
+      - name: Read the upstream commit
+        id: up
+        run: |
+          set -euo pipefail
+          read -r tag commit < build-repo/UPSTREAM
+          [ -n "$tag" ] && [ -n "$commit" ] || { echo "UPSTREAM must hold one line: <upstream tag> <full commit>" >&2; exit 1; }
+          # Each patch names the commit it was made against; it has to be the one UPSTREAM pins.
+          for patch in build-repo/patches/*.patch; do
+            grep -qxF "Upstream: XTLS/Xray-core $tag, commit $commit" "$patch" ||
+              { echo "$patch was not made against $tag ($commit); update its Upstream line or UPSTREAM" >&2; exit 1; }
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout xray ${{ steps.up.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: XTLS/Xray-core
+          ref: ${{ steps.up.outputs.tag }}
+          path: xray
+
+      - name: Check the tag still points at the pinned commit
+        env:
+          WANT: ${{ steps.up.outputs.commit }}
+        run: |
+          set -euo pipefail
+          got="$(git -C xray rev-parse HEAD)"
+          [ "$got" = "$WANT" ] || { echo "upstream tag points at $got, UPSTREAM pins $WANT" >&2; exit 1; }
+
+      - name: Apply the patches
+        id: patch
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for patch in "$GITHUB_WORKSPACE"/build-repo/patches/*.patch; do
+            echo "applying $(basename "$patch")"
+            git -C xray apply --whitespace=nowarn "$patch"
+          done
+          # The patch level is the build metadata the version line carries once all patches are on.
+          level="$(sed -n 's/^.*serial\.Concat("Xray ", Version(), "+\(sb\.[0-9][0-9]*\)".*/\1/p' xray/core/core.go)"
+          [ -n "$level" ] || { echo "the patches do not mark the version with +sb.N" >&2; exit 1; }
+          version="$TAG+$level"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=xray-$version" >> "$GITHUB_OUTPUT"
+          echo "building xray $version"
+
+      - name: Refuse a version already released here
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # The list is read first, so an API failure stops the run instead of reading as "not released".
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -qxF "$RELEASE_TAG" <<<"$tags"; then
+            echo "release $RELEASE_TAG already exists; raise the patch level to publish other contents" >&2
+            exit 1
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: xray/go.mod
+          check-latest: true
+          cache-dependency-path: xray/go.sum
+
+      - name: Test the patched packages
+        working-directory: xray
+        run: go test -count=1 ./app/dispatcher/... ./proxy/loopback/... ./common/session/... ./common/singbridge/... ./proxy/shadowsocks_2022/... ./core/...
+
+      - name: Build
+        working-directory: xray
+        env:
+          VERSION: ${{ steps.patch.outputs.version }}
+          COMMIT: ${{ steps.up.outputs.commit }}
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          # Same flags as upstream's release build. core.build is the short commit
+          # (upstream's `git describe --always` would read -dirty once patched).
+          commid="${COMMIT:0:7}"
+          plain="${VERSION#v}"
+          stage="$(mktemp -d)"
+          dist="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$dist"
+          for arch in amd64 arm64; do
+            echo "::group::build linux/$arch"
+            name="xray-$plain-linux-$arch"
+            mkdir -p "$stage/$name"
+            GOOS=linux GOARCH="$arch" go build -v -trimpath -buildvcs=false -gcflags="all=-l=4" \
+              -ldflags "-X github.com/xtls/xray-core/core.build=$commid -s -w -buildid=" \
+              -o "$stage/$name/xray" ./main
+            # MPL-2.0 3.1/3.2: recipients learn the license and where the source is.
+            cp LICENSE "$stage/$name/LICENSE"
+            tar -C "$stage" -czf "$dist/$name.tar.gz" "$name"
+            echo "::endgroup::"
+          done
+          # The runner is amd64: the built binary has to report the marked version.
+          first="$("$stage/xray-$plain-linux-amd64/xray" version | sed -n 1p)"
+          case "$first" in
+            "Xray $plain "*) echo "built: $first" ;;
+            *) echo "built xray reports \"$first\", want \"Xray $plain ...\"" >&2; exit 1 ;;
+          esac
+          cp "$GITHUB_WORKSPACE"/build-repo/patches/*.patch "$dist/"
+          (cd "$dist" && sha256sum ./*.tar.gz ./*.patch > checksums.sha256)
+          ls -lh "$dist"
+          cat "$dist/checksums.sha256"
+
+      - name: Keep the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.patch.outputs.release_tag }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the build
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.release_tag }}
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          TAG: ${{ needs.build.outputs.tag }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c checksums.sha256)
+          patches="$(cd dist && printf -- '- %s\n' *.patch)"
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "xray $VERSION" \
+            --notes "xray $TAG ($COMMIT) with these patches applied in order; the header of each says what it changes and why:
+
+          $patches
+
+          Source: upstream commit $COMMIT plus the patches, attached to this release. Licensed under MPL-2.0 (LICENSE in each archive).
+
+          Upstream release: https://github.com/XTLS/Xray-core/releases/tag/$TAG" \
+            dist/*.tar.gz dist/*.patch dist/checksums.sha256
