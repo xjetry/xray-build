@@ -1,0 +1,314 @@
+0002-shadowsocks-2022-close.patch (patch level sb.2)
+
+Upstream: XTLS/Xray-core v26.7.28, commit 5ca6f4b7d4dc20a881d4330e498892697627ec0c
+
+What it fixes:
+- A Shadowsocks 2022 connection (common/singbridge/pipe.go) did not end when
+  one side closed, because the copy waited for both directions and the close
+  of the link was a no-op:
+  - Outbound: after the server closed, the client got no EOF until it closed
+    the connection itself. The outbound now closes the link and returns once
+    the client has been idle for 2 seconds, the limit the code already had for
+    a connection whose client ended first. Before, that limit could not stop a
+    read that has no way to be interrupted; now the copy returns without
+    waiting for it. A direction that still carries data is not cut.
+  - Inbound: after the client closed, the connection to the target stayed open
+    for about 10 minutes. The inbound now closes the link, so the outbound
+    drains what is buffered and ends as it does for other inbounds.
+- UDP is unchanged.
+- common/singbridge/pipe_test.go checks both ends.
+- Upstream v26.9.30 replaced this code with its own Shadowsocks 2022
+  implementation, which ends connections the same way with the limits of the
+  policy. There is no part of it to take over on its own; drop this patch when
+  moving to that release.
+
+Version mark:
+- Raises the patch level in VersionStatement (core/core.go) from sb.1 to sb.2;
+  0001-loopback-stats.patch says how to read it.
+
+Applying: the patches here apply in the order of their file names, this one on
+top of 0001-loopback-stats.patch. git apply skips this text.
+
+diff --git a/common/singbridge/pipe.go b/common/singbridge/pipe.go
+index 94c5ee0..002b216 100644
+--- a/common/singbridge/pipe.go
++++ b/common/singbridge/pipe.go
+@@ -13,22 +13,56 @@ import (
+ 	"github.com/xtls/xray-core/transport"
+ )
+ 
++// halfClosedIdle is how long a connection may stay idle once one of its two
++// directions has ended.
++const halfClosedIdle = 2 * time.Second
++
++// CopyConn carries an inbound's client connection (serverConn) over the link
++// its dispatcher returned. When the client is done, closing link.Writer hands
++// that on to the outbound, which still has to drain what is buffered in the
++// link; it ends the connection once the target is done or idle, so no idle
++// limit is set here for that case.
+ func CopyConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn) error {
++	return copyConn(ctx, inboundConn, link, serverConn, 0)
++}
++
++// CopyOutboundConn carries an outbound's link over its connection to the
++// server (serverConn). When the server is done, an inbound that dispatched its
++// own link learns of it only by the outbound returning, and the read from that
++// inbound's client cannot be woken, so the connection ends once the client has
++// been idle for halfClosedIdle.
++func CopyOutboundConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn) error {
++	return copyConn(ctx, inboundConn, link, serverConn, halfClosedIdle)
++}
++
++func copyConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn, idleAfterServer time.Duration) error {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
+ 	conn := &PipeConnWrapper{
+-		W:    link.Writer,
+-		Conn: inboundConn,
++		W:               link.Writer,
++		Conn:            inboundConn,
++		idleAfterServer: idleAfterServer,
+ 	}
+ 	if ir, ok := link.Reader.(io.Reader); ok {
+ 		conn.R = ir
+ 	} else {
+ 		conn.R = &buf.BufferedReader{Reader: link.Reader}
+ 	}
+-	cancel := func() {
++	conn.T = signal.CancelAfterInactivity(ctx, func() {
++		cancel()
+ 		common.Interrupt(link.Reader)
+ 		common.Interrupt(serverConn)
++	}, 300*time.Second)
++	done := make(chan error, 1)
++	go func() { done <- bufio.CopyConn(ctx, conn, serverConn) }()
++	select {
++	case err := <-done:
++		return ReturnError(err)
++	case <-ctx.Done():
++		// bufio.CopyConn closes serverConn and then waits for both directions; a
++		// read from link.Reader may not return before this function does.
++		return ReturnError(ctx.Err())
+ 	}
+-	conn.T = signal.CancelAfterInactivity(ctx, cancel, 300*time.Second)
+-	return ReturnError(bufio.CopyConn(ctx, conn, serverConn))
+ }
+ 
+ type PipeConnWrapper struct {
+@@ -38,10 +72,17 @@ type PipeConnWrapper struct {
+ 
+ 	// A simple patch to avoid goroutine leak since sing infra cannot awake read block by write err
+ 	T *signal.ActivityTimer
++
++	idleAfterServer time.Duration
+ }
+ 
++// Close is called when there is nothing more to write: serverConn has ended.
+ func (w *PipeConnWrapper) Close() error {
+-	return nil
++	err := common.Close(w.W)
++	if w.idleAfterServer > 0 {
++		w.T.SetTimeout(w.idleAfterServer)
++	}
++	return err
+ }
+ 
+ func (w *PipeConnWrapper) Read(b []byte) (n int, err error) {
+@@ -49,7 +90,7 @@ func (w *PipeConnWrapper) Read(b []byte) (n int, err error) {
+ 	n, err = w.R.Read(b)
+ 	if err != nil {
+ 		// uplinkonly
+-		w.T.SetTimeout(2 * time.Second)
++		w.T.SetTimeout(halfClosedIdle)
+ 	}
+ 	return
+ }
+diff --git a/common/singbridge/pipe_test.go b/common/singbridge/pipe_test.go
+new file mode 100644
+index 0000000..c46894e
+--- /dev/null
++++ b/common/singbridge/pipe_test.go
+@@ -0,0 +1,157 @@
++package singbridge_test
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	. "github.com/xtls/xray-core/common/singbridge"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++// halfClosedIdle is the package's limit for a connection one direction of
++// which has ended.
++const halfClosedIdle = 2 * time.Second
++
++type copyFunc func(context.Context, net.Conn, *transport.Link, net.Conn) error
++
++// tcpPair returns the two ends of a loopback TCP connection.
++func tcpPair(t *testing.T) (near, far *net.TCPConn) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	c, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s, err := ln.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { c.Close(); s.Close() })
++	return c.(*net.TCPConn), s.(*net.TCPConn)
++}
++
++// start runs copy and reports its return on the channel.
++func start(copy copyFunc, link *transport.Link, conn net.Conn) <-chan error {
++	done := make(chan error, 1)
++	go func() { done <- copy(context.Background(), nil, link, conn) }()
++	return done
++}
++
++func wantReturn(t *testing.T, done <-chan error, within time.Duration) {
++	t.Helper()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("returned %v, want nil", err)
++		}
++	case <-time.After(within):
++		t.Fatalf("still running after %v", within)
++	}
++}
++
++func wantRunning(t *testing.T, done <-chan error, after time.Duration) {
++	t.Helper()
++	select {
++	case err := <-done:
++		t.Fatalf("returned %v before the other direction ended", err)
++	case <-time.After(after):
++	}
++}
++
++// clientReader reads what an inbound's client sends. Like the readers of the
++// inbounds that dispatch their own link, it has no way to be interrupted.
++type clientReader struct{ net.Conn }
++
++func (r clientReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	b, err := buf.ReadBuffer(r.Conn)
++	if err != nil {
++		return nil, err
++	}
++	return buf.MultiBuffer{b}, nil
++}
++
++// uninterruptible hides everything of a reader but ReadMultiBuffer.
++type uninterruptible struct{ buf.Reader }
++
++// The server closed and the client says nothing more: the outbound returns,
++// and what the server sent before is still in the link for the client to read.
++func TestOutboundEndsAfterServerCloses(t *testing.T) {
++	t.Parallel()
++	clientNear, _ := tcpPair(t)
++	serverNear, server := tcpPair(t)
++	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
++	done := start(CopyOutboundConn, &transport.Link{Reader: uninterruptible{clientReader{clientNear}}, Writer: downWriter}, serverNear)
++	common.Must2(server.Write([]byte("response")))
++	server.Close()
++	wantReturn(t, done, 3*halfClosedIdle)
++	got, err := io.ReadAll(&buf.BufferedReader{Reader: downReader})
++	if err != nil || string(got) != "response" {
++		t.Fatalf("read %q, %v from the link", got, err)
++	}
++}
++
++// The client ended its half and the server keeps sending: the outbound carries
++// it for as long as it lasts, not until the idle limit.
++func TestOutboundCarriesResponseAfterClientEnds(t *testing.T) {
++	t.Parallel()
++	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
++	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
++	serverNear, server := tcpPair(t)
++	done := start(CopyOutboundConn, &transport.Link{Reader: upReader, Writer: downWriter}, serverNear)
++	common.Must(upWriter.Close())
++	var sent bytes.Buffer
++	for tick, end := time.NewTicker(halfClosedIdle/8), time.Now().Add(4*halfClosedIdle); time.Now().Before(end); {
++		<-tick.C
++		common.Must2(server.Write([]byte("0123456789")))
++		sent.WriteString("0123456789")
++	}
++	server.Close()
++	wantReturn(t, done, 3*halfClosedIdle)
++	got, err := io.ReadAll(&buf.BufferedReader{Reader: downReader})
++	if err != nil || !bytes.Equal(got, sent.Bytes()) {
++		t.Fatalf("carried %d bytes (%v), the server sent %d", len(got), err, sent.Len())
++	}
++}
++
++// The client of an inbound closed: the outbound reads everything the client
++// sent and then EOF, even when it gets to it later than the idle limit, and
++// the inbound returns when the outbound is done.
++func TestInboundHandsClientCloseToOutbound(t *testing.T) {
++	t.Parallel()
++	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
++	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
++	clientNear, client := tcpPair(t)
++	done := start(CopyConn, &transport.Link{Reader: downReader, Writer: upWriter}, clientNear)
++	common.Must2(client.Write([]byte("request")))
++	client.Close()
++	wantRunning(t, done, 3*halfClosedIdle)
++	got := make(chan string, 1)
++	go func() {
++		b, err := io.ReadAll(&buf.BufferedReader{Reader: upReader})
++		if err != nil {
++			b = []byte(err.Error())
++		}
++		got <- string(b)
++	}()
++	select {
++	case b := <-got:
++		if b != "request" {
++			t.Fatalf("the outbound read %q", b)
++		}
++	case <-time.After(halfClosedIdle):
++		t.Fatal("the outbound never read EOF")
++	}
++	common.Must(downWriter.Close())
++	wantReturn(t, done, halfClosedIdle)
++}
+diff --git a/core/core.go b/core/core.go
+index 4b74863..f19502d 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -66,7 +66,7 @@ func Version() string {
+ // VersionStatement returns a list of strings representing the full version info.
+ func VersionStatement() []string {
+ 	return []string{
+-		serial.Concat("Xray ", Version(), "+sb.1", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
++		serial.Concat("Xray ", Version(), "+sb.2", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
+ 		intro,
+ 	}
+ }
+diff --git a/proxy/shadowsocks_2022/outbound.go b/proxy/shadowsocks_2022/outbound.go
+index f119595..d06d2f5 100644
+--- a/proxy/shadowsocks_2022/outbound.go
++++ b/proxy/shadowsocks_2022/outbound.go
+@@ -121,7 +121,7 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
+ 				return errors.New("client handshake").Base(err)
+ 			}
+ 		}
+-		return singbridge.CopyConn(ctx, inboundConn, link, serverConn)
++		return singbridge.CopyOutboundConn(ctx, inboundConn, link, serverConn)
+ 	} else {
+ 		var packetConn N.PacketConn
+ 		if pc, isPacketConn := inboundConn.(N.PacketConn); isPacketConn {
