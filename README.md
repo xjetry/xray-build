@@ -35,7 +35,7 @@ CGO_ENABLED=0 go build -trimpath -o xray ./main
 
 | 版本 | 包含的补丁 | 发布在 |
 | --- | --- | --- |
-| `v26.7.28+sb.1` | 0001 | [`xjetry/singbox-build` 的 `xray-v26.7.28+sb.1`](https://github.com/xjetry/singbox-build/releases/tag/xray-v26.7.28%2Bsb.1) |
+| `v26.7.28+sb.1` | 0001 | 本仓库的 [Releases](../../releases)；最初发布在 [`xjetry/singbox-build`](https://github.com/xjetry/singbox-build/releases/tag/xray-v26.7.28%2Bsb.1)，文件相同 |
 | `v26.7.28+sb.2` | 0001、0002 | 本仓库的 [Releases](../../releases) |
 
 ### 产物
@@ -88,7 +88,7 @@ The first line of `xray version` carries `+sb.N` after the upstream version, e.g
 
 | Version | Patches | Released in |
 | --- | --- | --- |
-| `v26.7.28+sb.1` | 0001 | [`xray-v26.7.28+sb.1` of `xjetry/singbox-build`](https://github.com/xjetry/singbox-build/releases/tag/xray-v26.7.28%2Bsb.1) |
+| `v26.7.28+sb.1` | 0001 | [Releases](../../releases) of this repository; first published in [`xjetry/singbox-build`](https://github.com/xjetry/singbox-build/releases/tag/xray-v26.7.28%2Bsb.1), same files |
 | `v26.7.28+sb.2` | 0001, 0002 | [Releases](../../releases) of this repository |
 
 ### Assets
