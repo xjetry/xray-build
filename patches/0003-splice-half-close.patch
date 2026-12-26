@@ -1,0 +1,343 @@
+0003-splice-half-close.patch (patch level sb.3)
+
+Upstream: XTLS/Xray-core v26.7.28, commit 5ca6f4b7d4dc20a881d4330e498892697627ec0c
+
+What it fixes:
+- On Linux, a download carried by splice (CopyRawConnIfExist in
+  proxy/proxy.go) was cut about one second after the client ended its half of
+  the connection, and the client read a normal EOF. It concerns connections
+  whose downlink is copied between two raw TCP connections: a SOCKS, HTTP or
+  dokodemo-door inbound without TLS to a freedom outbound, and VLESS Vision,
+  inbound or outbound, after it switched to direct copy.
+- The end of the uplink sets the idle limit of the policy (downlinkOnly, one
+  second by default), and the bytes a splice moves do not pass through the
+  process, so nothing reported them as activity. The timer now asks the kernel
+  before it gives up: while a splice runs, bytes the client acknowledged since
+  the last look (tcpi_bytes_acked) count as activity, as they do for a
+  connection that is not spliced. A connection that is idle after one side
+  ended still ends at the same limit, and an idle connection with both sides
+  open is still kept for 24 hours.
+- The start of a splice also sets the limit, to 24 hours. When the client
+  ended its half before that, the splice replaced the short limit and the
+  connection to a silent target stayed open for 24 hours. The limit an ended
+  direction has set now stays.
+- common/signal/timer_test.go and proxy/splice_linux_test.go check both.
+- Upstream still has this at commit cb0b20ee851d (2026-12-22). It splices in
+  chunks there, to report traffic sooner, but does not tell the timer.
+
+Version mark:
+- Raises the patch level in VersionStatement (core/core.go) from sb.2 to sb.3;
+  0001-loopback-stats.patch says how to read it.
+
+Applying: the patches here apply in the order of their file names, this one on
+top of 0002-shadowsocks-2022-close.patch. git apply skips this text.
+
+diff --git a/common/signal/timer.go b/common/signal/timer.go
+index d5b3560..e437071 100644
+--- a/common/signal/timer.go
++++ b/common/signal/timer.go
+@@ -21,6 +21,8 @@ type ActivityTimer struct {
+ 	onTimeout func()
+ 	consumed  atomic.Bool
+ 	once      sync.Once
++	halfDone  bool
++	moved     atomic.Pointer[func() bool]
+ }
+ 
+ func (t *ActivityTimer) Update() {
+@@ -31,10 +33,16 @@ func (t *ActivityTimer) Update() {
+ }
+ 
+ func (t *ActivityTimer) check() error {
++	moved := false
++	if f := t.moved.Load(); f != nil {
++		moved = (*f)()
++	}
+ 	select {
+ 	case <-t.updated:
+ 	default:
+-		t.finish()
++		if !moved {
++			t.finish()
++		}
+ 	}
+ 	return nil
+ }
+@@ -50,7 +58,24 @@ func (t *ActivityTimer) finish() {
+ 	})
+ }
+ 
++// SetTimeout replaces the timeout. After the timer is created it is called when
++// one direction of the connection has ended, with the limit for the other one.
+ func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
++	t.setTimeout(timeout, true)
++}
++
++// Splice is called when the kernel takes over copying one direction, so Update
++// is no longer called for it. Until the returned function is called, bytes that
++// moved, as moved reports since its last call, count as activity. The timeout
++// becomes timeout, unless the other direction has already ended and set the
++// limit that applies from then on.
++func (t *ActivityTimer) Splice(timeout time.Duration, moved func() bool) (done func()) {
++	t.moved.Store(&moved)
++	t.setTimeout(timeout, false)
++	return func() { t.moved.Store(nil) }
++}
++
++func (t *ActivityTimer) setTimeout(timeout time.Duration, halfDone bool) {
+ 	if t.consumed.Load() {
+ 		return
+ 	}
+@@ -62,9 +87,10 @@ func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
+ 	t.mu.Lock()
+ 	defer t.mu.Unlock()
+ 	// double check, just in case
+-	if t.consumed.Load() {
++	if t.consumed.Load() || (t.halfDone && !halfDone) {
+ 		return
+ 	}
++	t.halfDone = halfDone
+ 	newCheckTask := &task.Periodic{
+ 		Interval: timeout,
+ 		Execute:  t.check,
+@@ -80,6 +106,6 @@ func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeo
+ 		updated:   make(chan struct{}, 1),
+ 		onTimeout: cancel,
+ 	}
+-	timer.SetTimeout(timeout)
++	timer.setTimeout(timeout, false)
+ 	return timer
+ }
+diff --git a/common/signal/timer_test.go b/common/signal/timer_test.go
+index 263bec9..4347555 100644
+--- a/common/signal/timer_test.go
++++ b/common/signal/timer_test.go
+@@ -3,6 +3,7 @@ package signal_test
+ import (
+ 	"context"
+ 	"runtime"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -58,3 +59,52 @@ func TestActivityTimerZeroTimeout(t *testing.T) {
+ 	}
+ 	runtime.KeepAlive(timer)
+ }
++
++// While a splice runs, the bytes it moves keep the connection, also once the
++// other direction has ended and set a short limit. They no longer do when they
++// stop moving, or when the splice is over.
++func TestActivityTimerSplice(t *testing.T) {
++	const limit = time.Second
++	for _, tc := range []struct {
++		name string
++		stop func(moving *atomic.Bool, done func())
++	}{
++		{"nothing moves", func(moving *atomic.Bool, _ func()) { moving.Store(false) }},
++		{"the splice is over", func(_ *atomic.Bool, done func()) { done() }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			ctx, cancel := context.WithCancel(context.Background())
++			timer := CancelAfterInactivity(ctx, cancel, time.Hour)
++			var moving atomic.Bool
++			moving.Store(true)
++			done := timer.Splice(time.Hour, moving.Load)
++			timer.SetTimeout(limit)
++			select {
++			case <-ctx.Done():
++				t.Fatal("ended while bytes were moving")
++			case <-time.After(3 * limit):
++			}
++			tc.stop(&moving, done)
++			select {
++			case <-ctx.Done():
++			case <-time.After(3 * limit):
++				t.Fatal("did not end")
++			}
++		})
++	}
++}
++
++// A direction can end before the splice of the other one starts. Its limit
++// stays.
++func TestActivityTimerSpliceKeepsLimitOfEndedDirection(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	timer := CancelAfterInactivity(ctx, cancel, time.Hour)
++	timer.SetTimeout(time.Second)
++	defer timer.Splice(time.Hour, func() bool { return false })()
++	select {
++	case <-ctx.Done():
++	case <-time.After(3 * time.Second):
++		t.Fatal("the splice replaced the limit")
++	}
++}
+diff --git a/core/core.go b/core/core.go
+index f19502d..ad485c5 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -66,7 +66,7 @@ func Version() string {
+ // VersionStatement returns a list of strings representing the full version info.
+ func VersionStatement() []string {
+ 	return []string{
+-		serial.Concat("Xray ", Version(), "+sb.2", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
++		serial.Concat("Xray ", Version(), "+sb.3", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
+ 		intro,
+ 	}
+ }
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index ab7d7ab..2ef384d 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -753,9 +753,9 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
+ 			errors.LogDebug(ctx, "CopyRawConn splice")
+ 			statWriter, _ := writer.(*dispatcher.SizeStatWriter)
+ 			//runtime.Gosched() // necessary
+-			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
++			defer timer.Splice(24*time.Hour, bytesAcked(tc))() // prevent leak, just in case
+ 			if inTimer != nil {
+-				inTimer.SetTimeout(24 * time.Hour)
++				defer inTimer.Splice(24*time.Hour, bytesAcked(tc))()
+ 			}
+ 			w, err := tc.ReadFrom(readerConn)
+ 			if readCounter != nil {
+diff --git a/proxy/splice_linux.go b/proxy/splice_linux.go
+new file mode 100644
+index 0000000..66454d2
+--- /dev/null
++++ b/proxy/splice_linux.go
+@@ -0,0 +1,27 @@
++package proxy
++
++import (
++	"net"
++	"sync/atomic"
++
++	"golang.org/x/sys/unix"
++)
++
++// bytesAcked returns a function that reports whether the peer of conn has
++// acknowledged more bytes since its last call. It is how a splice into conn is
++// seen to make progress: the bytes do not pass through this process.
++func bytesAcked(conn *net.TCPConn) func() bool {
++	var last atomic.Uint64
++	return func() (moved bool) {
++		rawConn, err := conn.SyscallConn()
++		if err != nil {
++			return false
++		}
++		rawConn.Control(func(fd uintptr) {
++			if info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
++				moved = last.Swap(info.Bytes_acked) != info.Bytes_acked
++			}
++		})
++		return moved
++	}
++}
+diff --git a/proxy/splice_linux_test.go b/proxy/splice_linux_test.go
+new file mode 100644
+index 0000000..ecd5fbb
+--- /dev/null
++++ b/proxy/splice_linux_test.go
+@@ -0,0 +1,84 @@
++package proxy_test
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/signal"
++	. "github.com/xtls/xray-core/proxy"
++)
++
++// tcpPair returns the two ends of a loopback TCP connection.
++func tcpPair(t *testing.T) (near, far *net.TCPConn) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	c, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	s, err := ln.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { c.Close(); s.Close() })
++	return c.(*net.TCPConn), s.(*net.TCPConn)
++}
++
++// failWriter is the link's writer. The kernel writes to the client's
++// connection instead, so nothing arrives here.
++type failWriter struct{ *testing.T }
++
++func (w failWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	buf.ReleaseMulti(mb)
++	w.Error("copied without splice")
++	return nil
++}
++
++// The client ended its half and the target keeps sending over a splice: the
++// connection lasts as long as the target sends, and ends once it is idle.
++func TestSpliceCountsAsActivity(t *testing.T) {
++	const limit = time.Second
++	client, clientNear := tcpPair(t)
++	target, targetNear := tcpPair(t)
++	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 1})
++	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
++	ctx, cancel := context.WithCancel(ctx)
++	timer := signal.CancelAfterInactivity(ctx, cancel, 5*time.Minute)
++	go CopyRawConnIfExist(ctx, targetNear, clientNear, failWriter{t}, timer, nil)
++
++	// The splice is running once the client has read something.
++	var sent, got bytes.Buffer
++	common.Must2(target.Write([]byte("first")))
++	sent.WriteString("first")
++	if _, err := io.CopyN(&got, client, 5); err != nil {
++		t.Fatal(err)
++	}
++	timer.SetTimeout(limit)
++	for tick, end := time.NewTicker(limit/4), time.Now().Add(4*limit); time.Now().Before(end); {
++		<-tick.C
++		if ctx.Err() != nil {
++			t.Fatalf("ended after %d bytes with the target still sending", sent.Len())
++		}
++		common.Must2(target.Write([]byte("0123456789")))
++		sent.WriteString("0123456789")
++	}
++	select {
++	case <-ctx.Done():
++	case <-time.After(4 * limit):
++		t.Fatal("did not end after the target went idle")
++	}
++	if _, err := io.CopyN(&got, client, int64(sent.Len()-got.Len())); err != nil || !bytes.Equal(got.Bytes(), sent.Bytes()) {
++		t.Fatalf("the client read %q, %v", got.Bytes(), err)
++	}
++}
+diff --git a/proxy/splice_other.go b/proxy/splice_other.go
+new file mode 100644
+index 0000000..cc566f7
+--- /dev/null
++++ b/proxy/splice_other.go
+@@ -0,0 +1,10 @@
++//go:build !linux
++
++package proxy
++
++import "net"
++
++// bytesAcked is not used here: CopyRawConnIfExist splices on Linux only.
++func bytesAcked(*net.TCPConn) func() bool {
++	return func() bool { return false }
++}

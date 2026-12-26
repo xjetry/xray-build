@@ -18,6 +18,7 @@ Linux builds of one upstream [Xray-core](https://github.com/XTLS/Xray-core) rele
 | --- | --- | --- |
 | [`0001-loopback-stats.patch`](patches/0001-loopback-stats.patch) | 经 loopback 出站再分发的连接，不再重复计入用户流量与在线地址 | 上游在每次分发时都计一次，这样的连接在用户流量统计里正好是实际的两倍 |
 | [`0002-shadowsocks-2022-close.patch`](patches/0002-shadowsocks-2022-close.patch) | Shadowsocks 2022 的 TCP 连接，一端关闭后另一端几秒内随之关闭；还在传数据的方向不掐断，UDP 不变 | 上游这一版里，服务端关闭后客户端收不到结束，客户端断开后到目标的连接还要留约十分钟 |
+| [`0003-splice-half-close.patch`](patches/0003-splice-half-close.patch) | Linux 上由 splice 搬运的下载，客户端先结束发送后不再被截断；一端结束后空闲的连接仍按原来的时限收掉 | 上游这一版里，splice 搬的字节不算活动，客户端结束发送约一秒后下载被断开，客户端读到的却是正常结束 |
 
 自己构建：
 
@@ -31,16 +32,17 @@ CGO_ENABLED=0 go build -trimpath -o xray ./main
 
 ### 版本号
 
-`xray version` 的首行在上游版本后面带 `+sb.N`，例如 `Xray 26.7.28+sb.2 (…)`。`N` 是补丁级，每加一份补丁或改动一份补丁就加一；不带 `+sb.N` 的是没有打补丁的版本。它是 semver 的构建元数据，不参与版本先后的比较。
+`xray version` 的首行在上游版本后面带 `+sb.N`，例如 `Xray 26.7.28+sb.3 (…)`。`N` 是补丁级，每加一份补丁或改动一份补丁就加一；不带 `+sb.N` 的是没有打补丁的版本。它是 semver 的构建元数据，不参与版本先后的比较。
 
 | 版本 | 包含的补丁 | 发布在 |
 | --- | --- | --- |
 | `v26.7.28+sb.1` | 0001 | 本仓库的 [Releases](../../releases)；最初发布在 [`xjetry/singbox-build`](https://github.com/xjetry/singbox-build/releases/tag/xray-v26.7.28%2Bsb.1)，文件相同 |
 | `v26.7.28+sb.2` | 0001、0002 | 本仓库的 [Releases](../../releases) |
+| `v26.7.28+sb.3` | 0001、0002、0003 | 本仓库的 [Releases](../../releases) |
 
 ### 产物
 
-发布标签是 `xray-<version>`，例如 `xray-v26.7.28+sb.2`，附件有：
+发布标签是 `xray-<version>`，例如 `xray-v26.7.28+sb.3`，附件有：
 
 - `xray-<version>-linux-amd64.tar.gz`
 - `xray-<version>-linux-arm64.tar.gz`
@@ -71,6 +73,7 @@ The patches are in [`patches/`](patches) and apply in the order of their file na
 | --- | --- | --- |
 | [`0001-loopback-stats.patch`](patches/0001-loopback-stats.patch) | A connection dispatched again by a loopback outbound is no longer added a second time to the user's traffic and online addresses | Upstream counts on every dispatch, so the per-user stats read exactly twice the bytes such a connection carried |
 | [`0002-shadowsocks-2022-close.patch`](patches/0002-shadowsocks-2022-close.patch) | When one side of a Shadowsocks 2022 TCP connection closes, the other side is closed within seconds; a direction that still carries data is not cut, and UDP is unchanged | In this upstream release the client is not told that the server has closed, and the connection to the target stays open for about ten minutes after the client has gone |
+| [`0003-splice-half-close.patch`](patches/0003-splice-half-close.patch) | On Linux, a download carried by splice is no longer cut after the client ends its half of the connection; a connection that is idle after one side ended still ends at the same limit | In this upstream release the bytes a splice moves do not count as activity, so the download is cut about one second after the client stops sending, and the client reads a normal end |
 
 To build it yourself:
 
@@ -84,16 +87,17 @@ CGO_ENABLED=0 go build -trimpath -o xray ./main
 
 ### Version numbers
 
-The first line of `xray version` carries `+sb.N` after the upstream version, e.g. `Xray 26.7.28+sb.2 (…)`. `N` is the patch level: it goes up by one whenever a patch is added or changed. A build without `+sb.N` is not patched. It is semver build metadata and does not take part in version ordering.
+The first line of `xray version` carries `+sb.N` after the upstream version, e.g. `Xray 26.7.28+sb.3 (…)`. `N` is the patch level: it goes up by one whenever a patch is added or changed. A build without `+sb.N` is not patched. It is semver build metadata and does not take part in version ordering.
 
 | Version | Patches | Released in |
 | --- | --- | --- |
 | `v26.7.28+sb.1` | 0001 | [Releases](../../releases) of this repository; first published in [`xjetry/singbox-build`](https://github.com/xjetry/singbox-build/releases/tag/xray-v26.7.28%2Bsb.1), same files |
 | `v26.7.28+sb.2` | 0001, 0002 | [Releases](../../releases) of this repository |
+| `v26.7.28+sb.3` | 0001, 0002, 0003 | [Releases](../../releases) of this repository |
 
 ### Assets
 
-A release is tagged `xray-<version>`, e.g. `xray-v26.7.28+sb.2`, and carries:
+A release is tagged `xray-<version>`, e.g. `xray-v26.7.28+sb.3`, and carries:
 
 - `xray-<version>-linux-amd64.tar.gz`
 - `xray-<version>-linux-arm64.tar.gz`

@@ -109,7 +109,7 @@ jobs:
 
       - name: Test the patched packages
         working-directory: xray
-        run: go test -count=1 ./app/dispatcher/... ./proxy/loopback/... ./common/session/... ./common/singbridge/... ./proxy/shadowsocks_2022/... ./core/...
+        run: go test -count=1 ./app/dispatcher/... ./proxy/loopback/... ./common/session/... ./common/singbridge/... ./proxy/shadowsocks_2022/... ./core/... ./common/signal/... ./proxy
 
       - name: Build
         working-directory: xray
