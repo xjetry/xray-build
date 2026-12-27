@@ -1,0 +1,312 @@
+0005-shadowsocks-2022-downlink-only.patch (patch level sb.5)
+
+Upstream: XTLS/Xray-core v26.7.28, commit 5ca6f4b7d4dc20a881d4330e498892697627ec0c
+
+What it fixes:
+- A download through a Shadowsocks 2022 outbound was cut when its client had
+  ended its half of the connection and the data then paused for 2 to 4
+  seconds, and the client read a normal EOF. A congested link to the client is
+  enough: nothing is written while it is stalled. The limit was a constant of
+  common/singbridge/pipe.go, so downlinkOnly of the policy, which sets it for
+  the other outbounds, did nothing here.
+- The outbound (proxy/shadowsocks_2022/outbound.go) now passes downlinkOnly to
+  the copy, which uses it once the client has ended its half. It reads the
+  policy of level 0: the config of this outbound has no user level. Without a
+  downlinkOnly in the policy the limit is the default of the core, 1 second,
+  as for the other outbounds.
+- The limit for the other order is still 2 seconds: when the server has closed,
+  the connection ends once the client has been idle for that long
+  (0002-shadowsocks-2022-close.patch). Inbounds and UDP are unchanged.
+- common/singbridge/pipe_test.go checks both orders, and
+  proxy/shadowsocks_2022/outbound_test.go that the limit is the policy's.
+- Upstream v26.9.30 replaced this code with its own Shadowsocks 2022
+  implementation, whose outbound reads the same limit from level 0; drop this
+  patch together with 0002-shadowsocks-2022-close.patch when moving to that
+  release.
+
+Version mark:
+- Raises the patch level in VersionStatement (core/core.go) from sb.4 to sb.5;
+  0001-loopback-stats.patch says how to read it.
+
+Applying: the patches here apply in the order of their file names, this one on
+top of 0004-sniff-skip.patch. git apply skips this text.
+
+diff --git a/common/singbridge/pipe.go b/common/singbridge/pipe.go
+index 002b216..a2009c6 100644
+--- a/common/singbridge/pipe.go
++++ b/common/singbridge/pipe.go
+@@ -14,7 +14,8 @@ import (
+ )
+ 
+ // halfClosedIdle is how long a connection may stay idle once one of its two
+-// directions has ended.
++// directions has ended, unless that is the client's half of an outbound's
++// connection: the policy has the limit for that one.
+ const halfClosedIdle = 2 * time.Second
+ 
+ // CopyConn carries an inbound's client connection (serverConn) over the link
+@@ -23,24 +24,29 @@ const halfClosedIdle = 2 * time.Second
+ // link; it ends the connection once the target is done or idle, so no idle
+ // limit is set here for that case.
+ func CopyConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn) error {
+-	return copyConn(ctx, inboundConn, link, serverConn, 0)
++	return copyConn(ctx, inboundConn, link, serverConn, halfClosedIdle, 0)
+ }
+ 
+ // CopyOutboundConn carries an outbound's link over its connection to the
+ // server (serverConn). When the server is done, an inbound that dispatched its
+ // own link learns of it only by the outbound returning, and the read from that
+ // inbound's client cannot be woken, so the connection ends once the client has
+-// been idle for halfClosedIdle.
+-func CopyOutboundConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn) error {
+-	return copyConn(ctx, inboundConn, link, serverConn, halfClosedIdle)
++// been idle for halfClosedIdle. When the client is done, the response may still
++// be on its way and the connection ends once it has been idle for downlinkOnly,
++// the limit the policy sets for that.
++func CopyOutboundConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn, downlinkOnly time.Duration) error {
++	return copyConn(ctx, inboundConn, link, serverConn, downlinkOnly, halfClosedIdle)
+ }
+ 
+-func copyConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn, idleAfterServer time.Duration) error {
++// copyConn ends a connection that is idle for idleAfterLink once link.Reader has
++// ended, or for idleAfterServer, unless that is 0, once serverConn has ended.
++func copyConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn, idleAfterLink, idleAfterServer time.Duration) error {
+ 	ctx, cancel := context.WithCancel(ctx)
+ 	defer cancel()
+ 	conn := &PipeConnWrapper{
+ 		W:               link.Writer,
+ 		Conn:            inboundConn,
++		idleAfterLink:   idleAfterLink,
+ 		idleAfterServer: idleAfterServer,
+ 	}
+ 	if ir, ok := link.Reader.(io.Reader); ok {
+@@ -73,7 +79,7 @@ type PipeConnWrapper struct {
+ 	// A simple patch to avoid goroutine leak since sing infra cannot awake read block by write err
+ 	T *signal.ActivityTimer
+ 
+-	idleAfterServer time.Duration
++	idleAfterLink, idleAfterServer time.Duration
+ }
+ 
+ // Close is called when there is nothing more to write: serverConn has ended.
+@@ -89,8 +95,7 @@ func (w *PipeConnWrapper) Read(b []byte) (n int, err error) {
+ 	w.T.Update()
+ 	n, err = w.R.Read(b)
+ 	if err != nil {
+-		// uplinkonly
+-		w.T.SetTimeout(halfClosedIdle)
++		w.T.SetTimeout(w.idleAfterLink)
+ 	}
+ 	return
+ }
+diff --git a/common/singbridge/pipe_test.go b/common/singbridge/pipe_test.go
+index c46894e..da9ead2 100644
+--- a/common/singbridge/pipe_test.go
++++ b/common/singbridge/pipe_test.go
+@@ -19,8 +19,16 @@ import (
+ // which has ended.
+ const halfClosedIdle = 2 * time.Second
+ 
++// downlinkOnly stands in for the limit of the policy, longer than the one of
++// the package.
++const downlinkOnly = 4 * halfClosedIdle
++
+ type copyFunc func(context.Context, net.Conn, *transport.Link, net.Conn) error
+ 
++func copyOutbound(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn) error {
++	return CopyOutboundConn(ctx, inboundConn, link, serverConn, downlinkOnly)
++}
++
+ // tcpPair returns the two ends of a loopback TCP connection.
+ func tcpPair(t *testing.T) (near, far *net.TCPConn) {
+ 	t.Helper()
+@@ -91,7 +99,7 @@ func TestOutboundEndsAfterServerCloses(t *testing.T) {
+ 	clientNear, _ := tcpPair(t)
+ 	serverNear, server := tcpPair(t)
+ 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
+-	done := start(CopyOutboundConn, &transport.Link{Reader: uninterruptible{clientReader{clientNear}}, Writer: downWriter}, serverNear)
++	done := start(copyOutbound, &transport.Link{Reader: uninterruptible{clientReader{clientNear}}, Writer: downWriter}, serverNear)
+ 	common.Must2(server.Write([]byte("response")))
+ 	server.Close()
+ 	wantReturn(t, done, 3*halfClosedIdle)
+@@ -108,10 +116,10 @@ func TestOutboundCarriesResponseAfterClientEnds(t *testing.T) {
+ 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
+ 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
+ 	serverNear, server := tcpPair(t)
+-	done := start(CopyOutboundConn, &transport.Link{Reader: upReader, Writer: downWriter}, serverNear)
++	done := start(copyOutbound, &transport.Link{Reader: upReader, Writer: downWriter}, serverNear)
+ 	common.Must(upWriter.Close())
+ 	var sent bytes.Buffer
+-	for tick, end := time.NewTicker(halfClosedIdle/8), time.Now().Add(4*halfClosedIdle); time.Now().Before(end); {
++	for tick, end := time.NewTicker(halfClosedIdle/8), time.Now().Add(2*downlinkOnly); time.Now().Before(end); {
+ 		<-tick.C
+ 		common.Must2(server.Write([]byte("0123456789")))
+ 		sent.WriteString("0123456789")
+@@ -124,6 +132,25 @@ func TestOutboundCarriesResponseAfterClientEnds(t *testing.T) {
+ 	}
+ }
+ 
++// The client ended its half and the server pauses: the outbound waits for as
++// long as the policy says, and then ends the connection. The server has not
++// closed, so nothing else would.
++func TestOutboundWaitsForPausedResponseAfterClientEnds(t *testing.T) {
++	t.Parallel()
++	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
++	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
++	serverNear, server := tcpPair(t)
++	done := start(copyOutbound, &transport.Link{Reader: upReader, Writer: downWriter}, serverNear)
++	common.Must(upWriter.Close())
++	wantRunning(t, done, downlinkOnly-halfClosedIdle/2)
++	common.Must2(server.Write([]byte("late response")))
++	wantReturn(t, done, 2*downlinkOnly)
++	got, err := io.ReadAll(&buf.BufferedReader{Reader: downReader})
++	if err != nil || string(got) != "late response" {
++		t.Fatalf("read %q, %v from the link", got, err)
++	}
++}
++
+ // The client of an inbound closed: the outbound reads everything the client
+ // sent and then EOF, even when it gets to it later than the idle limit, and
+ // the inbound returns when the outbound is done.
+diff --git a/core/core.go b/core/core.go
+index a17f329..b26f5a0 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -66,7 +66,7 @@ func Version() string {
+ // VersionStatement returns a list of strings representing the full version info.
+ func VersionStatement() []string {
+ 	return []string{
+-		serial.Concat("Xray ", Version(), "+sb.4", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
++		serial.Concat("Xray ", Version(), "+sb.5", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
+ 		intro,
+ 	}
+ }
+diff --git a/proxy/shadowsocks_2022/outbound.go b/proxy/shadowsocks_2022/outbound.go
+index d06d2f5..093e856 100644
+--- a/proxy/shadowsocks_2022/outbound.go
++++ b/proxy/shadowsocks_2022/outbound.go
+@@ -17,6 +17,8 @@ import (
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/signal"
+ 	"github.com/xtls/xray-core/common/singbridge"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/policy"
+ 	"github.com/xtls/xray-core/transport"
+ 	"github.com/xtls/xray-core/transport/internet"
+ )
+@@ -28,9 +30,10 @@ func init() {
+ }
+ 
+ type Outbound struct {
+-	ctx    context.Context
+-	server net.Destination
+-	method shadowsocks.Method
++	ctx           context.Context
++	server        net.Destination
++	method        shadowsocks.Method
++	policyManager policy.Manager
+ }
+ 
+ func NewClient(ctx context.Context, config *ClientConfig) (*Outbound, error) {
+@@ -41,6 +44,7 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Outbound, error) {
+ 			Port:    net.Port(config.Port),
+ 			Network: net.Network_TCP,
+ 		},
++		policyManager: core.MustFromContext(ctx).GetFeature(policy.ManagerType()).(policy.Manager),
+ 	}
+ 	if C.Contains(shadowaead_2022.List, config.Method) {
+ 		if config.Key == "" {
+@@ -121,7 +125,8 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
+ 				return errors.New("client handshake").Base(err)
+ 			}
+ 		}
+-		return singbridge.CopyOutboundConn(ctx, inboundConn, link, serverConn)
++		// The config of this outbound has no user level, so it is level 0.
++		return singbridge.CopyOutboundConn(ctx, inboundConn, link, serverConn, o.policyManager.ForLevel(0).Timeouts.DownlinkOnly)
+ 	} else {
+ 		var packetConn N.PacketConn
+ 		if pc, isPacketConn := inboundConn.(N.PacketConn); isPacketConn {
+diff --git a/proxy/shadowsocks_2022/outbound_test.go b/proxy/shadowsocks_2022/outbound_test.go
+new file mode 100644
+index 0000000..f5d0fd3
+--- /dev/null
++++ b/proxy/shadowsocks_2022/outbound_test.go
+@@ -0,0 +1,78 @@
++package shadowsocks_2022_test
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/app/policy"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	. "github.com/xtls/xray-core/proxy/shadowsocks_2022"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++// serverDialer hands out one end of a TCP connection.
++type serverDialer struct {
++	internet.Dialer
++	conn stat.Connection
++}
++
++func (d serverDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
++	return d.conn, nil
++}
++
++// The client ended its half and the server says nothing: the connection ends
++// at the downlinkOnly of level 0 in the policy.
++func TestOutboundTakesDownlinkOnlyFromPolicy(t *testing.T) {
++	const downlinkOnly = 5 * time.Second
++	v, err := core.New(&core.Config{App: []*serial.TypedMessage{
++		serial.ToTypedMessage(&policy.Config{Level: map[uint32]*policy.Policy{
++			0: {Timeout: &policy.Policy_Timeout{DownlinkOnly: &policy.Second{Value: uint32(downlinkOnly / time.Second)}}},
++		}}),
++	}})
++	common.Must(err)
++	defer v.Close()
++	ctx := context.WithValue(context.Background(), core.XrayKey(1), v)
++	o, err := NewClient(ctx, &ClientConfig{
++		Address: net.NewIPOrDomain(net.LocalHostIP), Port: 1,
++		Method: "2022-blake3-aes-128-gcm", Key: "AAAAAAAAAAAAAAAAAAAAAA==",
++	})
++	common.Must(err)
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	common.Must(err)
++	defer ln.Close()
++	near, err := net.Dial("tcp", ln.Addr().String())
++	common.Must(err)
++	defer near.Close()
++	server, err := ln.Accept()
++	common.Must(err)
++	defer server.Close()
++
++	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
++	_, downWriter := pipe.New(pipe.WithoutSizeLimit())
++	common.Must(upWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("request"))}))
++	common.Must(upWriter.Close())
++	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: net.TCPDestination(net.ParseAddress("192.0.2.1"), 80)}})
++	began := time.Now()
++	done := make(chan error, 1)
++	go func() {
++		done <- o.Process(ctx, &transport.Link{Reader: upReader, Writer: downWriter}, serverDialer{conn: near})
++	}()
++	select {
++	case err := <-done:
++		if took := time.Since(began); err != nil || took < downlinkOnly-time.Second/2 {
++			t.Fatalf("returned %v after %v, want nil after %v", err, took, downlinkOnly)
++		}
++	case <-time.After(2 * downlinkOnly):
++		t.Fatalf("still running after %v", 2*downlinkOnly)
++	}
++}
