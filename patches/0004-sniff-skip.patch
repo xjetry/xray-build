@@ -1,0 +1,220 @@
+0004-sniff-skip.patch (patch level sb.4)
+
+Upstream: XTLS/Xray-core v26.7.28, commit 5ca6f4b7d4dc20a881d4330e498892697627ec0c
+
+What it fixes:
+- With sniffing enabled on an inbound, the dispatcher waits up to 200ms for
+  the first payload of the client before it dials the target. In a protocol in
+  which the server speaks first (SSH, SMTP, MySQL) the client sends nothing
+  until it has heard from the server, so every connection was that much later.
+- Dispatch and DispatchLink (app/dispatcher/default.go) no longer sniff a
+  connection when the client named a domain, or when the destination port is
+  one of 21, 22, 23, 25, 110, 143, 587, 3306 and 5900, the well-known ports of
+  such protocols. These two functions are the only callers of the sniffer.
+- A connection to a domain is therefore routed, and with routeOnly off also
+  dialled, by the name the client sent. A name in its payload that differs no
+  longer replaces it. Sniffing gives a connection to an address its domain, as
+  before, except on the ports above.
+- Such a connection does not match routing rules on protocol or attrs, which
+  come from sniffing, and on the ports above fake DNS does not map an address
+  back to its domain.
+- app/dispatcher/sniff_skip_test.go checks both functions.
+- Upstream still has the wait at commit cb0b20ee851d (2026-12-22).
+
+Version mark:
+- Raises the patch level in VersionStatement (core/core.go) from sb.3 to sb.4;
+  0001-loopback-stats.patch says how to read it.
+
+Applying: the patches here apply in the order of their file names, this one on
+top of 0003-splice-half-close.patch. git apply skips this text.
+
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 99dc534..61cc7ee 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -2,6 +2,7 @@ package dispatcher
+ 
+ import (
+ 	"context"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -284,7 +285,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 
+ 	sniffingRequest := content.SniffingRequest
+ 	inbound, outbound := d.getLink(ctx)
+-	if !sniffingRequest.Enabled {
++	if !sniffingRequest.Enabled || skipSniffing(destination) {
+ 		go d.routedDispatch(ctx, outbound, destination)
+ 	} else {
+ 		go func() {
+@@ -340,7 +341,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 	}
+ 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
+ 	sniffingRequest := content.SniffingRequest
+-	if !sniffingRequest.Enabled {
++	if !sniffingRequest.Enabled || skipSniffing(destination) {
+ 		d.routedDispatch(ctx, outbound, destination)
+ 	} else {
+ 		cReader := &cachedReader{
+@@ -375,6 +376,18 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 	return nil
+ }
+ 
++// serverFirstPorts are the well-known ports of protocols in which the server
++// speaks first: FTP, SSH, Telnet, SMTP, POP3, IMAP, mail submission, MySQL and
++// VNC. The client sends nothing there until it has heard from the server.
++var serverFirstPorts = []net.Port{21, 22, 23, 25, 110, 143, 587, 3306, 5900}
++
++// skipSniffing reports whether a connection to destination is dispatched
++// without waiting for the first payload: the client named a domain, or it sends
++// no payload before the server has spoken.
++func skipSniffing(destination net.Destination) bool {
++	return destination.Address.Family().IsDomain() || slices.Contains(serverFirstPorts, destination.Port)
++}
++
+ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
+ 	payload := buf.NewWithSize(32767)
+ 	defer payload.Release()
+diff --git a/app/dispatcher/sniff_skip_test.go b/app/dispatcher/sniff_skip_test.go
+new file mode 100644
+index 0000000..8d88232
+--- /dev/null
++++ b/app/dispatcher/sniff_skip_test.go
+@@ -0,0 +1,122 @@
++package dispatcher_test
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	. "github.com/xtls/xray-core/app/dispatcher"
++	"github.com/xtls/xray-core/app/policy"
++	"github.com/xtls/xray-core/app/proxyman"
++	_ "github.com/xtls/xray-core/app/proxyman/outbound"
++	"github.com/xtls/xray-core/app/stats"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++// targetRecorder is an outbound that reports the target of each connection.
++type targetRecorder struct {
++	outbound.Handler
++	targets chan net.Destination
++}
++
++func (*targetRecorder) Tag() string  { return "recorder" }
++func (*targetRecorder) Start() error { return nil }
++func (*targetRecorder) Close() error { return nil }
++
++func (r *targetRecorder) Dispatch(ctx context.Context, link *transport.Link) {
++	obs := session.OutboundsFromContext(ctx)
++	r.targets <- obs[len(obs)-1].Target
++	common.Interrupt(link.Reader)
++	common.Close(link.Writer)
++}
++
++// The first payload names sniffed.example, and sniffing replaces the target
++// with it. A connection that is not sniffed keeps the target of the client.
++func TestSniffingSkipsDomainsAndServerFirstPorts(t *testing.T) {
++	const payload = "GET / HTTP/1.1\r\nHost: sniffed.example\r\n\r\n"
++	v, err := core.New(&core.Config{App: []*serial.TypedMessage{
++		serial.ToTypedMessage(&Config{}),
++		serial.ToTypedMessage(&policy.Config{}),
++		serial.ToTypedMessage(&stats.Config{}),
++		serial.ToTypedMessage(&proxyman.OutboundConfig{}),
++	}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer v.Close()
++	rec := &targetRecorder{targets: make(chan net.Destination, 1)}
++	if err := v.GetFeature(outbound.ManagerType()).(outbound.Manager).AddHandler(context.Background(), rec); err != nil {
++		t.Fatal(err)
++	}
++	d := v.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
++
++	ways := map[string]func(context.Context, net.Destination) error{
++		"Dispatch": func(ctx context.Context, dest net.Destination) error {
++			link, err := d.Dispatch(ctx, dest)
++			if err != nil {
++				return err
++			}
++			// Without sniffing the outbound may be done before this is written.
++			_ = link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte(payload))})
++			return nil
++		},
++		"DispatchLink": func(ctx context.Context, dest net.Destination) error {
++			upReader, upWriter := pipe.New()
++			_, downWriter := pipe.New()
++			if err := upWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte(payload))}); err != nil {
++				return err
++			}
++			return d.DispatchLink(ctx, dest, &transport.Link{Reader: upReader, Writer: downWriter})
++		},
++	}
++	ip, domain := net.ParseAddress("192.0.2.1"), net.ParseAddress("asked.example")
++	type testCase struct {
++		dest    net.Destination
++		sniffed bool
++	}
++	cases := []testCase{
++		{net.TCPDestination(ip, 80), true},
++		{net.TCPDestination(ip, 443), true},
++		{net.TCPDestination(ip, 2222), true},
++		{net.TCPDestination(domain, 80), false},
++		{net.TCPDestination(domain, 22), false},
++	}
++	for _, port := range []net.Port{21, 22, 23, 25, 110, 143, 587, 3306, 5900} {
++		cases = append(cases, testCase{net.TCPDestination(ip, port), false})
++	}
++	for name, dispatch := range ways {
++		for _, tc := range cases {
++			t.Run(name+"/"+tc.dest.NetAddr(), func(t *testing.T) {
++				ctx := context.WithValue(context.Background(), core.XrayKey(1), v)
++				ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
++					Enabled:                        true,
++					OverrideDestinationForProtocol: []string{"http"},
++				}})
++				if err := dispatch(ctx, tc.dest); err != nil {
++					t.Fatal(err)
++				}
++				want := tc.dest
++				if tc.sniffed {
++					want.Address = net.ParseAddress("sniffed.example")
++				}
++				select {
++				case got := <-rec.targets:
++					if got != want {
++						t.Errorf("target = %v, want %v", got, want)
++					}
++				case <-time.After(10 * time.Second):
++					t.Fatal("the connection did not reach the outbound")
++				}
++			})
++		}
++	}
++}
+diff --git a/core/core.go b/core/core.go
+index ad485c5..a17f329 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -66,7 +66,7 @@ func Version() string {
+ // VersionStatement returns a list of strings representing the full version info.
+ func VersionStatement() []string {
+ 	return []string{
+-		serial.Concat("Xray ", Version(), "+sb.3", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
++		serial.Concat("Xray ", Version(), "+sb.4", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
+ 		intro,
+ 	}
+ }
